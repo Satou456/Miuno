@@ -105,6 +105,7 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/deploy.yml
+    secrets: inherit
     with:
       tag: ${{ needs.sync.outputs.tag }}
       commit: ${{ needs.sync.outputs.commit }}
