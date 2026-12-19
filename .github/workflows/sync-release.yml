@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: Miuno
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Production release channel for this run only
+        type: choice
+        options: [stable, beta, rc]
+        default: stable
+        required: true
+      prerelease_tag:
+        description: Optional exact Beta or RC tag (e.g. v0.1.5-beta.1)
+        type: string
+        required: false
+
+permissions: {}
+concurrency:
+  group: miuno-sync-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Satou456/Miuno' && github.ref == 'refs/heads/deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      object: ${{ steps.release.outputs.object }}
+    steps:
+      - name: Fast-forward the fork and select an upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+          PIN: ${{ inputs.prerelease_tag }}
+        run: |
+          set -euo pipefail
+          upstream=repos/PaloMiku/Miuno
+          fork=repos/Satou456/Miuno
+          head=$(gh api "$upstream/git/ref/heads/main" --jq .object.sha)
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$CHANNEL" == stable ]]; then
+            if [[ $(gh api "$fork/git/ref/heads/main" --jq .object.sha) != "$head" ]]; then
+              gh api --method PATCH "$fork/git/refs/heads/main" -f sha="$head" -F force=false --jq .object.sha
+            fi
+            test "$(gh api "$fork/git/ref/heads/main" --jq .object.sha)" = "$head"
+            echo "Fork main matches upstream: $head"
+          fi
+
+          number='(0|[1-9][0-9]*)'
+          pattern="^v$number[.]$number[.]$number"
+          if [[ "$CHANNEL" == stable ]]; then
+            [[ -z "$PIN" ]] || { echo "::error::Choose beta or rc for a prerelease tag"; exit 1; }
+            tag=$(gh api "$upstream/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$CHANNEL" =~ ^(beta|rc)$ ]]
+            pattern="$pattern-$CHANNEL[.]$number"
+            tag=$(gh api --paginate "$upstream/releases?per_page=100" |
+              jq -sr --arg pattern "$pattern$" --arg pin "$PIN" '
+                add | map(select(.draft == false and .prerelease == true and
+                  (.tag_name | test($pattern)) and ($pin == "" or .tag_name == $pin)))
+                | max_by(.published_at) | .tag_name // empty')
+          fi
+          [[ "$tag" =~ $pattern$ ]] || { echo "::error::No matching published $CHANNEL release"; exit 1; }
+          echo "Selected $tag ($CHANNEL)"
+
+          # Preserve the annotated tag object, not just the commit it points to.
+          object=$(gh api "$upstream/git/ref/tags/$tag" --jq .object.sha)
+          [[ "$object" =~ ^[0-9a-f]{40}$ ]]
+          existing=$(gh api "$fork/git/matching-refs/tags/$tag" |
+            jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -n "$existing" ]]; then
+            if [[ "$existing" != "$object" ]]; then
+              echo "::error::$tag differs in the fork; refusing to replace it"
+              exit 1
+            fi
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+              echo "$tag is already synced"
+              exit 0
+            fi
+          fi
+
+          commit=$(gh api "$upstream/commits/refs/tags/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "$upstream/git/ref/tags/$tag" --jq .object.sha)" = "$object"
+          gh api "$upstream/compare/$commit...$head" |
+            jq -e '.status == "ahead" or .status == "identical"' >/dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ -z "$existing" ]]; then
+            echo "object=$object" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: sync
+    if: needs.sync.outputs.tag != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      commit: ${{ needs.sync.outputs.commit }}
+
+  mirror-tag:
+    needs: [sync, deploy]
+    if: needs.sync.outputs.object != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Copy the original tag only after successful delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          OBJECT: ${{ needs.sync.outputs.object }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/PaloMiku/Miuno/git/ref/tags/$TAG" --jq .object.sha)" = "$OBJECT"
+          gh api --method POST repos/Satou456/Miuno/git/refs -f ref="refs/tags/$TAG" -f sha="$OBJECT" --jq .ref

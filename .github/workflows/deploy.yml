@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Miuno
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Deploy production
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.repository == 'Satou456/Miuno' && github.ref == 'refs/heads/deploy'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 20
+    concurrency:
+      group: miuno-production
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Verify official Linux AMD64 bundle
+        id: bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]]
+          [[ "$TAG" != *-* || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/PaloMiku/Miuno/commits/refs/tags/$TAG" --jq .sha)" = "$COMMIT"
+          archive="miuno-$TAG-linux-amd64-full.tar.gz"
+          gh release download "$TAG" --repo PaloMiku/Miuno \
+            --pattern "$archive" --pattern manifest.json --pattern SHA256SUMS
+          for file in manifest.json "$archive"; do
+            sha=$(awk -v f="$file" '$2 == f {print $1}' SHA256SUMS)
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$sha" "$file" | sha256sum -c -
+          done
+          jq -e --arg v "${TAG#v}" --arg c "$COMMIT" --arg file "$archive" --arg sha "$sha" '
+            .project == "Miuno" and .version == $v and .commit == $c and .sourceDirty == false and
+            any(.artifacts[]; .name == $file and .platform == "linux/amd64" and .sha256 == $sha)
+          ' manifest.json >/dev/null
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Send verified bundle to production
+        env:
+          SHA: ${{ steps.bundle.outputs.sha }}
+          SSH_HOST: ${{ secrets.MIUNO_SSH_HOST }}
+          SSH_USER: ${{ secrets.MIUNO_SSH_USER }}
+          SSH_KEY: ${{ secrets.MIUNO_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.MIUNO_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          VERSION=${TAG#v}
+          archive="miuno-$TAG-linux-amd64-full.tar.gz"
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$keydir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$keydir/known_hosts"
+          ssh -T -i "$keydir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=30 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keydir/known_hosts" \
+            -o ForwardAgent=no -o ClearAllForwardings=yes \
+            "$SSH_USER@$SSH_HOST" "deploy $VERSION $COMMIT $SHA" < "$archive"
