@@ -39,6 +39,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          MIRROR_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
           PIN: ${{ inputs.prerelease_tag }}
         run: |
@@ -96,6 +97,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           if [[ -z "$existing" ]]; then
+            [[ -n "$MIRROR_TOKEN" ]] || { echo "::error::Configure UPSTREAM_SYNC_TOKEN before delivering a new release"; exit 1; }
             echo "object=$object" >> "$GITHUB_OUTPUT"
           fi
 
@@ -120,7 +122,7 @@ jobs:
     steps:
       - name: Copy the original tag only after successful delivery
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           TAG: ${{ needs.sync.outputs.tag }}
           OBJECT: ${{ needs.sync.outputs.object }}
         run: |
