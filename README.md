@@ -18,8 +18,10 @@
 
 打开 **Actions → Sync upstream release → Run workflow**，选择 `deploy`：
 
-- `stable`：同步源码并重新检查最新正式版，即使Fork 已有标签也会发送安装包。
+- `stable`：同步源码并重新检查最新正式版，即使 Fork 已有标签也会发送安装包。
 - `beta` 或 `rc`：仅本次使用该通道，不更新 `main`。可填写 `prerelease_tag` 指定已发布的版本，例如 `v0.1.5-beta.1`；留空则选择该通道最近发布的版本。
+
+勾选 `sync_only` 后，工作流只检查所选版本，跳过部署和标签复制。`stable` 通道仍会将 `main` 快进到上游最新提交。
 
 同一版本和提交只校验安装包与服务健康状态，不重启。接收端拒绝同版本不同提交，也不会降级。同一版本号下，Beta 早于 RC，RC 早于正式版。
 
@@ -36,6 +38,8 @@ restrict,command="/home/USER/miuno/ops/cd-receive.sh" ssh-ed25519 PUBLIC_KEY
 升级时，接收脚本先备份数据库，再在端口 3100 启动候选容器。健康检查通过后才切换 Web 服务。切换失败时，脚本恢复原 Web 配置。预检期间可能已执行数据库迁移，数据库是否回滚需人工判断。备份保存在 `~/miuno/backup`，安装包解压到 `~/miuno/releases`，需定期检查磁盘空间。
 
 ## GitHub 配置
+
+仓库的 Actions 密钥 `UPSTREAM_SYNC_TOKEN` 用于快进 `main` 和复制标签。使用仅授权本仓库的细粒度个人访问令牌，授予 `Contents` 和 `Workflows` 读写权限，以便同步包含工作流变更的提交。
 
 生产环境 `production` 仅允许 `deploy` 分支访问。[部署工作流](.github/workflows/deploy.yml) 的 SSH 步骤读取以下环境密钥：
 

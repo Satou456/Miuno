@@ -17,6 +17,10 @@ on:
         description: Optional exact Beta or RC tag (e.g. v0.1.5-beta.1)
         type: string
         required: false
+      sync_only:
+        description: Check the release and sync main (stable only) without deploying or copying tags
+        type: boolean
+        default: false
 
 permissions: {}
 concurrency:
@@ -29,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       commit: ${{ steps.release.outputs.commit }}
@@ -50,7 +54,9 @@ jobs:
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$CHANNEL" == stable ]]; then
             if [[ $(gh api "$fork/git/ref/heads/main" --jq .object.sha) != "$head" ]]; then
-              gh api --method PATCH "$fork/git/refs/heads/main" -f sha="$head" -F force=false --jq .object.sha
+              # Upstream commits can change workflow files, which requires Workflows: write.
+              GH_TOKEN="${MIRROR_TOKEN:?Configure UPSTREAM_SYNC_TOKEN to sync main}" \
+                gh api --method PATCH "$fork/git/refs/heads/main" -f sha="$head" -F force=false --jq .object.sha
             fi
             test "$(gh api "$fork/git/ref/heads/main" --jq .object.sha)" = "$head"
             echo "Fork main matches upstream: $head"
@@ -103,7 +109,7 @@ jobs:
 
   deploy:
     needs: sync
-    if: needs.sync.outputs.tag != ''
+    if: needs.sync.outputs.tag != '' && !inputs.sync_only
     permissions:
       contents: read
     uses: ./.github/workflows/deploy.yml
